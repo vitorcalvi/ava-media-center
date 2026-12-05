@@ -1,7 +1,10 @@
-# Test-only override: no service can reach the Internet. This file is never used
-# by the production Compose stack, and no production environment switch enables mocks.
+# Test-only override: source fixtures and downloader cannot reach the Internet.
+# Fireshare has a separate bridge for its localhost-published HTTP port: Docker
+# does not publish ports for containers attached only to internal networks.
+# No production environment switch enables mocks.
 services:
   fireshare:
+    networks: [ingress]
     environment:
       GUNICORN_WORKERS: "1"
       GUNICORN_THREADS: "2"
@@ -33,5 +36,9 @@ services:
       retries: 20
 
 networks:
+  # The source fixtures and downloader stay exclusively on this internal network.
   default:
     internal: true
+  # Only the web application joins this bridge; it cannot reach mock-source.
+  ingress:
+    driver: bridge

@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPCookieProcessor, Request, build_opener
+from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,16 +34,17 @@ def require(condition, message):
 class Api:
     def __init__(self, base):
         self.base = base
-        self.opener = build_opener(HTTPCookieProcessor(CookieJar()))
+        # Test requests target loopback directly, regardless of runner proxy env.
+        self.opener = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
 
-    def call(self, path, method="GET", body=None, expected=200):
+    def call(self, path, method="GET", body=None, expected=200, timeout=30):
         data = json.dumps(body).encode() if body is not None else None
         req = Request(self.base + path, data=data, method=method, headers={
             "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest",
             "Origin": self.base,
         })
         try:
-            with self.opener.open(req, timeout=30) as response:
+            with self.opener.open(req, timeout=timeout) as response:
                 status, payload = response.status, response.read()
         except HTTPError as exc:
             status, payload = exc.code, exc.read()
@@ -55,15 +56,17 @@ class Api:
         self.call("/api/login", "POST", {"username": "test-admin", "password": "synthetic-test-password"})
 
 
-def wait_ready(api, seconds=180):
+def wait_ready(api, seconds=60):
     deadline = time.monotonic() + seconds
+    last_error = "No HTTP request completed"
     while time.monotonic() < deadline:
         try:
-            api.call("/api/loggedin")
+            api.call("/api/loggedin", timeout=min(5, max(1, deadline - time.monotonic())))
             return
-        except (URLError, OSError, AssertionError):
+        except (URLError, OSError, AssertionError) as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
             time.sleep(1)
-    raise AssertionError("Fireshare did not become ready")
+    raise AssertionError(f"Fireshare at {api.base} did not become ready: {last_error}")
 
 
 def main():
@@ -101,10 +104,43 @@ def main():
                                     capture_output=capture, text=True)
             return result.stdout.strip() if capture else result
 
+        def inspect_service(service):
+            cid = dc("ps", "--all", "-q", service, capture=True)
+            if not cid:
+                return None
+            return json.loads(subprocess.check_output(["docker", "inspect", cid], text=True))[0]
+
+        def diagnostics():
+            # Select only non-secret fields; a full inspect dump includes env.
+            print("Docker HTTP/network diagnostics:", flush=True)
+            for service in ("fireshare", "instagram-download-worker", "instagram-publish-worker", "mock-source"):
+                try:
+                    inspection = inspect_service(service)
+                    if inspection is None:
+                        print(f"{service}: no container", flush=True)
+                        continue
+                    print(json.dumps({
+                        "service": service,
+                        "state": inspection["State"]["Status"],
+                        "health": inspection["State"].get("Health", {}).get("Status"),
+                        "ports": inspection["NetworkSettings"]["Ports"],
+                        "networks": list(inspection["NetworkSettings"]["Networks"]),
+                    }), flush=True)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    print(f"{service}: diagnostics unavailable ({type(exc).__name__})", flush=True)
+
         try:
             if not args.no_build:
                 dc("build", "fireshare", "instagram-download-worker")
             dc("up", "-d", "--wait", "--wait-timeout", "240")
+            web_container = inspect_service("fireshare")
+            bindings = web_container["NetworkSettings"]["Ports"].get("80/tcp") or []
+            require(any(binding["HostIp"] == "127.0.0.1" and binding["HostPort"] == str(port)
+                        for binding in bindings),
+                    f"Docker did not publish Fireshare's localhost HTTP port; actual bindings: {bindings!r}")
+            fixture_network = json.loads(subprocess.check_output(
+                ["docker", "network", "inspect", project + "_default"], text=True))[0]
+            require(fixture_network["Internal"], "Source fixture network must remain internal")
             admin, anonymous = Api(f"http://127.0.0.1:{port}"), Api(f"http://127.0.0.1:{port}")
             wait_ready(admin)
             admin.login()
@@ -113,14 +149,17 @@ def main():
 
             # Assert the real container boundary, not just application policy.
             for service in ("fireshare", "instagram-download-worker", "instagram-publish-worker"):
-                cid = dc("ps", "-q", service, capture=True)
-                inspection = json.loads(subprocess.check_output(["docker", "inspect", cid], text=True))[0]
+                inspection = inspect_service(service)
                 mounts = {m["Destination"]: m for m in inspection["Mounts"]}
                 require("/var/run/docker.sock" not in mounts, "No Docker socket may be mounted")
                 if service == "fireshare":
+                    require(set(inspection["NetworkSettings"]["Networks"]) == {project + "_ingress"},
+                            "Web ingress must be separate from the source fixture network")
                     require("/state" not in mounts and "/input" not in mounts,
                             "Fireshare must never receive private media staging")
                 elif service == "instagram-download-worker":
+                    require(set(inspection["NetworkSettings"]["Networks"]) == {project + "_default"},
+                            "Downloader must stay exclusively on the internal fixture network")
                     require("/videos" not in mounts and "/data" not in mounts,
                             "Network downloader must not receive library or application DB")
                     require(not mounts["/jobs/control"]["RW"], "Downloader cannot edit trusted requests")
@@ -261,6 +300,7 @@ def main():
             print("      cancel/resume, crash recovery, indexing retry, persistent status and anonymous feed exclusion with PUBLIC defaults; isolation mounts verified.")
             return 0
         except BaseException:
+            diagnostics()
             dc("logs", "--no-color", "--tail", "120", check=False)
             raise
         finally:
