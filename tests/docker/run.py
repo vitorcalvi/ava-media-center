@@ -37,7 +37,7 @@ class Api:
         # Test requests target loopback directly, regardless of runner proxy env.
         self.opener = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
 
-    def call(self, path, method="GET", body=None, expected=200, timeout=30):
+    def call(self, path, method="GET", body=None, expected=200, timeout=30, parse_json=True):
         data = json.dumps(body).encode() if body is not None else None
         req = Request(self.base + path, data=data, method=method, headers={
             "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest",
@@ -50,6 +50,10 @@ class Api:
             status, payload = exc.code, exc.read()
         accepted = expected if isinstance(expected, tuple) else (expected,)
         require(status in accepted, f"{method} {path}: expected {accepted}, got {status}: {payload[:800]!r}")
+        # Auth denials may be HTML from nginx/Flask. Status-only checks opt out
+        # explicitly; successful API operations retain strict JSON decoding.
+        if not parse_json:
+            return None
         return json.loads(payload) if payload else None
 
     def login(self):
@@ -144,8 +148,8 @@ def main():
             admin, anonymous = Api(f"http://127.0.0.1:{port}"), Api(f"http://127.0.0.1:{port}")
             wait_ready(admin)
             admin.login()
-            anonymous.call("/api/instagram-imports", expected=401)
-            anonymous.call("/api/instagram-imports", "POST", {}, expected=401)
+            anonymous.call("/api/instagram-imports", expected=401, parse_json=False)
+            anonymous.call("/api/instagram-imports", "POST", {}, expected=401, parse_json=False)
 
             # Assert the real container boundary, not just application policy.
             for service in ("fireshare", "instagram-download-worker", "instagram-publish-worker"):

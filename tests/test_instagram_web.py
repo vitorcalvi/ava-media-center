@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from io import BytesIO
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from click.testing import CliRunner
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "app/server"), str(ROOT / "instagram-importer")]
 
@@ -23,8 +26,8 @@ import job_store
 import web_worker
 from fireshare import create_app, db, logger, util
 from fireshare.instagram_jobs import store
-from fireshare import instagram_worker
-from fireshare.instagram_privacy import reservation, suppress_notification
+from fireshare import cli, instagram_worker
+from fireshare.instagram_privacy import initial_private, reservation, reserve, suppress_notification
 from fireshare.models import MediaFolder, User, Video, VideoInfo
 
 
@@ -258,6 +261,34 @@ class WorkerScannerTests(unittest.TestCase):
         self.assertEqual(self.status(job_id)["status"], "imported", self.status(job_id))
         self.assert_indexed(2)
 
+    def test_index_retry_preserves_copy_checkpoint_when_destination_temporarily_disappears(self):
+        job_id = self.submit()
+        self.download()
+        self.publish(scan=Mock(side_effect=RuntimeError("scan interrupted")))
+        copied_files = self.jobs.read("results", job_id)["files"]
+        self.assertEqual(len(copied_files), 2)
+        shutil.rmtree(self.root / "state/batches" / job_id)
+
+        # The API accepted this retry while the folder existed. A mount/folder
+        # interruption before the worker opens it must not erase the copy plan.
+        self.action(job_id, "retry-index")
+        selected = self.root / "videos/selected"
+        held = self.root / "videos/temporarily-held"
+        selected.rename(held)
+        scan = Mock()
+        self.publish(scan=scan)
+        self.assertEqual(self.status(job_id)["status"], "index_failed")
+        self.assertEqual(self.jobs.read("results", job_id)["files"], copied_files)
+        scan.assert_not_called()
+
+        held.rename(selected)
+        self.action(job_id, "retry-index")
+        self.assertFalse(web_worker.run_once(self.jobs, self.root / "state"))
+        with patch.object(importer, "stage_job", side_effect=AssertionError("Must not re-download")):
+            self.publish()
+        self.assertEqual(self.status(job_id)["status"], "imported", self.status(job_id))
+        self.assert_indexed(2)
+
     def test_restart_after_copy_is_idempotent(self):
         job_id = self.submit()
         self.download()
@@ -308,6 +339,159 @@ class WorkerScannerTests(unittest.TestCase):
         instagram_worker.run_scan("selected")
         db.session.remove()
         self.assertEqual(VideoInfo.query.filter_by(private=False).count(), 1)
+
+    def check_renamed_import(self, scanner_command):
+        job_id = self.submit()
+        self.download()
+        config_path = self.root / "data/config.json"
+        config = json.loads(config_path.read_text())
+        config.setdefault("integrations", {}).update({
+            "discord_webhook_url": "https://hooks.invalid/discord",
+            "generic_webhook_url": "https://hooks.invalid/generic",
+        })
+        config_path.write_text(json.dumps(config))
+        invocations = []
+
+        def scan_folder(folder_name):
+            if scanner_command == "scan-videos":
+                arguments = [["scan-videos", "--root=" + folder_name]]
+            else:
+                arguments = [["scan-video", "--path=" + folder_name + "/" + path.name]
+                             for path in sorted((self.root / "videos" / folder_name).glob("*.mp4"))]
+            for arguments_for_file in arguments:
+                invocations.append(CliRunner().invoke(cli.cli, arguments_for_file))
+
+        def rename_then_scan(folder_name):
+            # Reproduce an administrator rename after publication but before
+            # either scanner has created VideoInfo. The same folder UUID stays
+            # selected, but no original path reservation matches these names.
+            (self.root / "videos" / folder_name).rename(self.root / "videos/renamed")
+            db.session.get(MediaFolder, self.folder_id).path = "renamed"
+            db.session.commit()
+            scan_folder("renamed")
+
+        with patch.object(cli, "send_discord_webhook") as discord, \
+                patch.object(cli, "send_generic_webhook") as generic, \
+                patch.object(cli, "get_public_watch_url") as watch_url:
+            self.publish(scan=rename_then_scan)
+            self.assertTrue(invocations)
+            for invocation in invocations:
+                self.assertEqual(invocation.exit_code, 0, repr(invocation.exception) + invocation.output)
+            # The publisher must not claim success against its old path snapshot.
+            self.assertEqual(self.status(job_id)["status"], "index_failed", self.status(job_id))
+            db.session.remove()
+            rows = Video.query.all()
+            self.assertEqual(len(rows), 2)
+            for row in rows:
+                self.assertTrue(row.path.startswith("renamed/"))
+                self.assertEqual(row.folder_id, self.folder_id)
+                self.assertTrue(row.available)
+                self.assertTrue(row.info.private)
+                self.assertIsNotNone(reservation(row.path, row.video_id))
+                self.assertTrue(suppress_notification(row.video_id))
+                row.info.webhook_pending = True
+            db.session.commit()
+            self.assertEqual(len(self.client.get("/api/videos?sort=updated_at%20desc").json["videos"]), 2)
+            self.assertEqual(self.anonymous.get("/api/videos/public?sort=updated_at%20desc").json,
+                             {"videos": []})
+
+            # Deferred notification delivery bypasses _notify_new_video. It must
+            # still consume the pending flag without constructing or sending links.
+            cli._post_pending_webhooks()
+            self.assertEqual(VideoInfo.query.filter_by(webhook_pending=True).count(), 0)
+            discord.assert_not_called()
+            generic.assert_not_called()
+            watch_url.assert_not_called()
+
+            # Re-resolve the same selected folder and finish from the copy plan,
+            # without a new download or even the old staging batch.
+            shutil.rmtree(self.root / "state/batches" / job_id)
+            self.action(job_id, "retry-index")
+            self.assertFalse(web_worker.run_once(self.jobs, self.root / "state"))
+            self.publish(scan=scan_folder)
+            self.assertEqual(self.status(job_id)["status"], "imported", self.status(job_id))
+            self.assertEqual(self.status(job_id)["counts"]["imported"], 2)
+            self.assertEqual(Video.query.count(), 2)
+            self.assertEqual(VideoInfo.query.filter_by(private=True).count(), 2)
+            self.assertEqual(self.anonymous.get("/api/videos/public?sort=updated_at%20desc").json,
+                             {"videos": []})
+            discord.assert_not_called()
+            generic.assert_not_called()
+            watch_url.assert_not_called()
+
+    def test_bulk_scanner_keeps_renamed_import_private_and_suppresses_webhooks(self):
+        self.check_renamed_import("scan-videos")
+
+    def test_single_scanner_keeps_renamed_import_private_and_suppresses_webhooks(self):
+        self.check_renamed_import("scan-video")
+
+    def test_visibility_identity_requires_full_checksum_despite_matching_prefix_id(self):
+        # Fireshare hashes only the first 16 MiB. Construct an actual collision
+        # under that rule so a different tail cannot inherit imported identity.
+        prefix = self.media["first"].ljust(16 * 1024 * 1024, b"\0")
+        original = self.root / "videos/selected/original.mp4"
+        collision = self.root / "videos/elsewhere/collision.mp4"
+        original.write_bytes(prefix + b"original tail")
+        collision.write_bytes(prefix + b"different tail")
+        video_id = util.video_id(original)
+        self.assertEqual(util.video_id(collision), video_id)
+        reserve("selected/original.mp4", video_id, hashlib.sha256(original.read_bytes()).hexdigest(),
+                self.folder_id, self.admin_id)
+        with self.assertRaises(ValueError):
+            initial_private("elsewhere/collision.mp4", video_id, False)
+        with self.assertRaises(ValueError):
+            reserve("elsewhere/collision.mp4", video_id, hashlib.sha256(collision.read_bytes()).hexdigest(),
+                    self.other_id, self.admin_id)
+
+    def test_visibility_identity_hash_rejects_symlink_components_and_unsafe_paths(self):
+        original = self.root / "videos/selected/original.mp4"
+        original.write_bytes(self.media["first"])
+        video_id = util.video_id(original)
+        reserve("selected/original.mp4", video_id, hashlib.sha256(self.media["first"]).hexdigest(),
+                self.folder_id, self.admin_id)
+        moved = self.root / "videos/elsewhere/moved.mp4"
+        original.rename(moved)
+        self.assertTrue(initial_private("elsewhere/moved.mp4", video_id, False))
+
+        (self.root / "videos/alias").symlink_to(self.root / "videos/elsewhere", target_is_directory=True)
+        (self.root / "videos/elsewhere/linked.mp4").symlink_to(moved)
+        for path in ("alias/moved.mp4", "elsewhere/linked.mp4"):
+            with self.subTest(path=path), self.assertRaises(OSError):
+                initial_private(path, video_id, False)
+        for path in (str(moved), "../videos/elsewhere/moved.mp4", "elsewhere//moved.mp4",
+                     "elsewhere/./moved.mp4", "elsewhere/../elsewhere/moved.mp4", "elsewhere\\moved.mp4"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                initial_private(path, video_id, False)
+        root_alias = self.root / "library-parent-link"
+        root_alias.symlink_to(self.root / "videos", target_is_directory=True)
+        with patch.dict(self.app.config["PATHS"], {"video": root_alias / "elsewhere"}), self.assertRaises(OSError):
+            initial_private("moved.mp4", video_id, False)
+
+    def test_visibility_identity_corruption_fails_closed_after_rename(self):
+        original = self.root / "videos/selected/original.mp4"
+        original.write_bytes(self.media["first"])
+        video_id = util.video_id(original)
+        reserve("selected/original.mp4", video_id, hashlib.sha256(self.media["first"]).hexdigest(),
+                self.folder_id, self.admin_id)
+        original.rename(self.root / "videos/elsewhere/moved.mp4")
+        identity = self.root / "data/instagram-import-reservations" / ("identity-" + video_id + ".json")
+        identity.write_text("{broken")
+        with self.assertRaises(ValueError):
+            initial_private("elsewhere/moved.mp4", video_id, False)
+
+    def test_visibility_reservation_replays_identity_only_checkpoint_before_copy(self):
+        video_id = util.video_id(Path(self.fixture_dir.name) / "first.mp4")
+        digest = hashlib.sha256(self.media["first"]).hexdigest()
+        path = "selected/not-yet-copied.mp4"
+        reserve(path, video_id, digest, self.folder_id, self.admin_id)
+        registry = self.root / "data/instagram-import-reservations"
+        # Simulate the durable state after the first marker's fsync and before
+        # the second marker or any final media file could become visible.
+        (registry / (hashlib.sha256(path.encode()).hexdigest() + ".json")).unlink()
+        self.assertFalse((self.root / "videos" / path).exists())
+        reserve(path, video_id, digest, self.folder_id, self.admin_id)
+        self.assertEqual(reservation(path, video_id)["sha256"], digest)
+        self.assertEqual(len(list(registry.glob("*.json"))), 2)
 
     def test_cancel_before_publisher_verification_never_copies(self):
         job_id = self.submit()

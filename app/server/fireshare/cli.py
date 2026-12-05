@@ -240,6 +240,11 @@ def _generic_webhook_values(video_id, video_url):
     }
 
 def _post_new_video_webhooks(video_id, config, domain):
+    # Deferred webhook delivery reaches this function without _notify_new_video.
+    # Check before constructing a watch URL so every automatic delivery path
+    # preserves the importer's explicit-sharing requirement, including renames.
+    if suppress_notification(video_id):
+        return
     integrations = config.get("integrations", {})
     discord_webhook_url = integrations.get("discord_webhook_url")
     generic_webhook_url = integrations.get("generic_webhook_url")

@@ -73,8 +73,14 @@ def process_job(jobs, state_dir, job, scan=None):
     job_id = job["id"]
     progress = jobs.read("progress", job_id) or {}
     previous = jobs.read("results", job_id) or {}
+    # Retry indexing must keep the durable copy plan through every checkpoint,
+    # including a crash immediately after the initial status write or a folder
+    # that becomes unavailable before destination() can open it. Staging may
+    # already have been removed, so this is the only no-download recovery plan.
+    copied_files = (previous.get("files", []) if job.get("action") == "index"
+                    and previous.get("attempt") == job["attempt"] else [])
     result = {"attempt": job["attempt"], "index_attempt": job.get("index_attempt", 0),
-              "counts": shared.counts(progress), "files": []}
+              "counts": shared.counts(progress), "files": copied_files}
     copying_started = False
 
     def save(status, message_code=None):
@@ -99,9 +105,8 @@ def process_job(jobs, state_dir, job, scan=None):
             save("indexing" if job.get("action") == "index" else "verifying")
         with destination(job["folder_id"], job["folder_uuid"]) as (folder, target, target_fd):
             if job.get("action") == "index":
-                # The copy plan is retained even when the previous scan failed.
-                # This path deliberately never opens the source/downloader.
-                result["files"] = previous.get("files", [])
+                # The copy plan was retained before any status write. This path
+                # deliberately never opens the source/downloader.
                 copying_started = True
                 save("indexing")
             else:
