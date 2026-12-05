@@ -30,6 +30,7 @@ import LocalOfferIcon from '@mui/icons-material/LocalOffer'
 import FolderOpenIcon from '@mui/icons-material/FolderOpen'
 import FolderCopyIcon from '@mui/icons-material/FolderCopy'
 import PhotoLibraryIcon from '@mui/icons-material/PhotoLibrary'
+import InstagramIcon from '@mui/icons-material/Instagram'
 
 import { useMediaQuery, useTheme } from '@mui/material'
 import { useNavigate, useLocation } from 'react-router-dom'
@@ -63,7 +64,7 @@ const DEMO_BANNER_HEIGHT = 34
 // bar and the spacer that reserves room for it are both dropped, so the content
 // starts at the very top. On mobile they stay, because the bar carries the
 // drawer toggle that navigation depends on there.
-const PAGES_WITHOUT_TOP_BAR = ['/files', '/settings', '/image', '/profile']
+const PAGES_WITHOUT_TOP_BAR = ['/files', '/settings', '/image', '/profile', '/import-instagram']
 
 // Content pages carry the key that Settings → Sidebar orders and hides them by
 // (see common/sidebarPages.js). Entries without a key form the fixed account
@@ -78,6 +79,7 @@ const allPages = [
   // Every /api/admin/files* endpoint checks current_user.admin, so gating this on
   // manage_library would advertise a page whose every request answers 403.
   { title: 'File Manager', icon: <FolderOpenIcon />, href: '/files', private: true, adminOnly: true },
+  { title: 'Import from Instagram', icon: <InstagramIcon />, href: '/import-instagram', private: true, adminOnly: true },
   { title: 'Settings', icon: <SettingsIcon />, href: '/settings', private: true },
 ]
 
@@ -827,7 +829,7 @@ function MainNavbar({
           px:
             page === '/watch' || page === '/image'
               ? 0
-              : page === '/settings' || page === '/files'
+              : page === '/settings' || page === '/files' || page === '/import-instagram'
                 ? mainPadding
                 : { xs: 0, sm: mainPadding },
           py: page !== '/watch' && page !== '/image' ? mainPadding : 0,

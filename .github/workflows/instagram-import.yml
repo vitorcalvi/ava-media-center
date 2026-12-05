@@ -1,0 +1,59 @@
+name: Instagram import
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [feature/instagram-web-import]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: instagram-import-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Tests, frontend, and isolated Docker import
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: app/client/package-lock.json
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python -m pip install -e app/server -r instagram-importer/requirements.txt
+          mkdir -p .test-tmp
+          echo "TMPDIR=$PWD/.test-tmp" >> "$GITHUB_ENV"
+      - name: Keep the production free-space safety floor in Docker tests
+        run: |
+          # Only unused SDKs on this disposable CI runner; never library data.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h .
+      - name: Existing importer and new discovery tests
+        run: python -IB -m unittest discover -s instagram-importer -p 'test_*.py' -v
+      - name: Authenticated API, workers, and scanner tests
+        run: python -IB -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Frontend build
+        run: |
+          npm --prefix app/client ci
+          npm --prefix app/client run build
+          npm --prefix app/client run test:instagram-import
+      - name: Browser import workflow
+        working-directory: app/client
+        run: |
+          npx playwright install --with-deps chromium
+          npm run test:instagram-import:browser
+      - name: End-to-end Docker import, actual indexing, and anonymous privacy
+        run: python tests/docker/run.py

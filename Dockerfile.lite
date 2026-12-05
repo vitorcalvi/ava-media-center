@@ -36,6 +36,8 @@ COPY app/nginx/error.html /etc/nginx/error.html
 COPY app/nginx/api_unavailable.html /etc/nginx/api_unavailable.html
 COPY app/server/ /app/server
 COPY migrations/ /migrations
+# Shared verifier and URL validation; the web app never mounts private media staging.
+COPY instagram-importer/importer.py instagram-importer/instagram_source.py instagram-importer/export_source.py instagram-importer/job_store.py instagram-importer/web_worker.py /opt/ava-importer/
 COPY --from=client /app/build /app/build
 COPY --from=client /app/package.json /app
 RUN pip install --no-cache-dir --ignore-installed /app/server \
@@ -59,6 +61,7 @@ ENV TZ=UTC
 ENV PATH=/usr/local/bin:$PATH
 # GPU transcoding is permanently disabled in the lite image — NVENC is not available.
 # entrypoint-lite.sh enforces TRANSCODE_GPU=false at runtime, overriding any user-supplied value.
+ENV AVA_IMPORTER_PATH=/opt/ava-importer
 ENV FIRESHARE_LITE=true
 ENV TRANSCODE_GPU=false
 

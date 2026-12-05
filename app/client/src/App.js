@@ -17,6 +17,7 @@ import FolderView from './views/FolderView'
 import Tags from './views/Tags'
 import TagVideos from './views/TagVideos'
 import FileManager from './views/FileManager'
+import InstagramImport from './views/InstagramImport'
 import Profile from './views/Profile'
 import SetupPassword from './views/SetupPassword'
 import darkTheme from './common/darkTheme'
@@ -208,6 +209,16 @@ export default function App() {
                 <AuthWrapper redirect={'/login'}>
                   <MainNavbar page="/files" collapsed={!drawerOpen}>
                     <FileManager />
+                  </MainNavbar>
+                </AuthWrapper>
+              }
+            />
+            <Route
+              path="/import-instagram"
+              element={
+                <AuthWrapper redirect={'/login'}>
+                  <MainNavbar page="/import-instagram" collapsed={!drawerOpen}>
+                    <InstagramImport />
                   </MainNavbar>
                 </AuthWrapper>
               }

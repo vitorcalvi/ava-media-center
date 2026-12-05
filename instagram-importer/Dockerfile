@@ -17,7 +17,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy source files
-COPY importer.py instagram_source.py export_source.py ./
+COPY importer.py instagram_source.py export_source.py job_store.py web_worker.py ./
 
 # Create directories with correct ownership
 RUN mkdir -p /state /publish /input /tmp && \

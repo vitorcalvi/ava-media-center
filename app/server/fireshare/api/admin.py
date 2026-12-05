@@ -547,6 +547,9 @@ def create_video_folder():
 
     try:
         new_folder_path.mkdir()
+        # Empty folders created in File Manager are real import destinations too.
+        _get_or_create_media_folder(folder_name, "video")
+        db.session.commit()
         logger.info(f"Created folder: {new_folder_path}")
         return Response(status=201)
     except Exception as e:
