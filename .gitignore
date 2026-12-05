@@ -163,3 +163,8 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+
+# Disposable import verification data
+.test-tmp/
+app/client/playwright-report/
+app/client/test-results/

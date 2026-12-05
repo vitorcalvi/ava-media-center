@@ -7,3 +7,10 @@
 app/server/test_videos/*.*
 ava-media-data/
 .env
+.git/
+.venv/
+.test-tmp/
+app/client/node_modules/
+app/client/build/
+app/client/playwright-report/
+app/client/test-results/

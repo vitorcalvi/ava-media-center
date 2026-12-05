@@ -1,0 +1,44 @@
+# Test-only override: source fixtures and downloader cannot reach the Internet.
+# Fireshare has a separate bridge for its localhost-published HTTP port: Docker
+# does not publish ports for containers attached only to internal networks.
+# No production environment switch enables mocks.
+services:
+  fireshare:
+    networks: [ingress]
+    environment:
+      GUNICORN_WORKERS: "1"
+      GUNICORN_THREADS: "2"
+      MINUTES_BETWEEN_VIDEO_SCANS: "60"
+
+  instagram-download-worker:
+    entrypoint: [python, -I, /fixtures/downloader.py]
+    volumes:
+      - ./tests/docker:/fixtures:ro
+    depends_on:
+      mock-source:
+        condition: service_healthy
+
+  mock-source:
+    image: ava-media-center-importer:local
+    user: "${AVA_UID:-1000}:${AVA_GID:-1000}"
+    entrypoint: [python, -I, /fixtures/mock_source.py]
+    command: []
+    volumes:
+      - ./tests/docker:/fixtures:ro
+    tmpfs: ["/tmp:size=50m,mode=1777"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+networks:
+  # The source fixtures and downloader stay exclusively on this internal network.
+  default:
+    internal: true
+  # Only the web application joins this bridge; it cannot reach mock-source.
+  ingress:
+    driver: bridge

@@ -8,16 +8,49 @@ x-videos: &videos
 
 x-state: &state
   type: bind
-  source: ./ava-media-data/private/state
+  source: ${AVA_PRIVATE_DIR:-./ava-media-data/private}/state
   target: /state
   bind:
     create_host_path: false
 
-x-import-worker: &import-worker
-  image: ava-media-center-importer:local
+x-control: &control
+  type: bind
+  source: ${AVA_PRIVATE_DIR:-./ava-media-data/private}/jobs/control
+  target: /jobs/control
+  bind:
+    create_host_path: false
+
+x-progress: &progress
+  type: bind
+  source: ${AVA_PRIVATE_DIR:-./ava-media-data/private}/jobs/progress
+  target: /jobs/progress
+  bind:
+    create_host_path: false
+
+x-results: &results
+  type: bind
+  source: ${AVA_PRIVATE_DIR:-./ava-media-data/private}/jobs/results
+  target: /jobs/results
+  bind:
+    create_host_path: false
+
+x-ava-build: &ava-build
+  image: ${AVA_FIRESHARE_IMAGE:-ava-media-center:local}
   build:
-    context: ./instagram-importer
-  profiles: [import]
+    context: .
+    dockerfile: Dockerfile.lite
+
+x-fireshare-env: &fireshare-env
+  ADMIN_USERNAME: ${AVA_ADMIN_USERNAME:-ava-admin}
+  ADMIN_PASSWORD: ${AVA_ADMIN_PASSWORD:?Set AVA_ADMIN_PASSWORD locally before running Compose}
+  PUID: ${AVA_UID:-1000}
+  PGID: ${AVA_GID:-1000}
+  DOMAIN: ${AVA_DOMAIN:-}
+  AVA_IMPORT_ENABLED: "true"
+  AVA_IMPORT_JOBS: /jobs
+  AVA_IMPORTER_PATH: /opt/ava-importer
+
+x-worker-security: &worker-security
   user: "${AVA_UID:-1000}:${AVA_GID:-1000}"
   read_only: true
   cap_drop: [ALL]
@@ -25,34 +58,93 @@ x-import-worker: &import-worker
   tmpfs: ["/tmp:size=100m,mode=1777,noexec,nosuid,nodev"]
   cpus: 1.0
   mem_limit: 1g
-  pids_limit: 100
+  pids_limit: 128
   init: true
+
+x-import-worker: &import-worker
+  <<: *worker-security
+  image: ava-media-center-importer:local
+  build:
+    context: ./instagram-importer
 
 services:
   fireshare:
-    image: ${AVA_FIRESHARE_IMAGE:-shaneisrael/fireshare:latest-lite}
+    <<: *ava-build
+    restart: unless-stopped
     ports:
       - "127.0.0.1:${AVA_PORT:-8080}:80"
-    environment:
-      ADMIN_USERNAME: ${AVA_ADMIN_USERNAME:-ava-admin}
-      ADMIN_PASSWORD: ${AVA_ADMIN_PASSWORD:?Set AVA_ADMIN_PASSWORD locally before running Compose}
-      PUID: ${AVA_UID:-1000}
-      PGID: ${AVA_GID:-1000}
-      DOMAIN: ${AVA_DOMAIN:-}
+    environment: *fireshare-env
     volumes:
-      - ./ava-media-data/data:/data
-      - ./ava-media-data/processed:/processed
-      - ./ava-media-data/images:/images
+      - ${AVA_DATA_DIR:-./ava-media-data/data}:/data
+      - ${AVA_PROCESSED_DIR:-./ava-media-data/processed}:/processed
+      - ${AVA_IMAGES_DIR:-./ava-media-data/images}:/images
       - <<: *videos
         target: /videos
+      - *control
+      - <<: *progress
+        read_only: true
+      - <<: *results
+        read_only: true
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1/api/loggedin', timeout=5)"]
+      interval: 5s
+      timeout: 6s
+      start_period: 60s
+      retries: 20
 
+  # Only this worker accesses Instagram. It cannot see the library or Fireshare DB.
+  instagram-download-worker:
+    <<: *import-worker
+    restart: unless-stopped
+    entrypoint: [python, -I, /app/web_worker.py]
+    command: []
+    environment:
+      AVA_IMPORT_JOBS: /jobs
+      STATE_DIR: /state
+    volumes:
+      - *state
+      - <<: *control
+        read_only: true
+      - *progress
+      - <<: *results
+        read_only: true
+
+  # This is the only web-import process that copies and indexes staged media.
+  # It shares no network with Instagram, and never needs the Docker socket.
+  instagram-publish-worker:
+    <<: [*ava-build, *worker-security]
+    restart: unless-stopped
+    network_mode: none
+    entrypoint: [python, -m, fireshare.instagram_worker]
+    command: []
+    depends_on:
+      fireshare:
+        condition: service_healthy
+    environment:
+      <<: *fireshare-env
+      STATE_DIR: /state
+      IMAGE_DIRECTORY: /tmp/ava-images
+    volumes:
+      - ${AVA_DATA_DIR:-./ava-media-data/data}:/data
+      - ${AVA_PROCESSED_DIR:-./ava-media-data/processed}:/processed
+      - <<: *videos
+        target: /videos
+      - *state
+      - <<: *control
+        read_only: true
+      - <<: *progress
+        read_only: true
+      - *results
+
+  # Existing explicit CLI/offline workflows remain available on demand.
   instagram-importer:
     <<: *import-worker
+    profiles: [import]
     environment:
       IMPORT_ROLE: stager
     volumes:
       - type: bind
-        source: ./ava-media-data/private/intake
+        source: ${AVA_PRIVATE_DIR:-./ava-media-data/private}/intake
         target: /input
         read_only: true
         bind:
@@ -61,6 +153,7 @@ services:
 
   instagram-publisher:
     <<: *import-worker
+    profiles: [import]
     network_mode: none
     environment:
       IMPORT_ROLE: publisher

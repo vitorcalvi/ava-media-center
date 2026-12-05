@@ -17,6 +17,7 @@ import requests
 import re
 
 from .constants import SUPPORTED_FILE_EXTENSIONS
+from .instagram_privacy import initial_private, suppress_notification, serialized_video_scan, reservation
 
 # Helper functions for persistent game suggestions storage
 def _get_suggestions_file():
@@ -239,6 +240,11 @@ def _generic_webhook_values(video_id, video_url):
     }
 
 def _post_new_video_webhooks(video_id, config, domain):
+    # Deferred webhook delivery reaches this function without _notify_new_video.
+    # Check before constructing a watch URL so every automatic delivery path
+    # preserves the importer's explicit-sharing requirement, including renames.
+    if suppress_notification(video_id):
+        return
     integrations = config.get("integrations", {})
     discord_webhook_url = integrations.get("discord_webhook_url")
     generic_webhook_url = integrations.get("generic_webhook_url")
@@ -260,7 +266,7 @@ def _post_new_video_webhooks(video_id, config, domain):
 
 def _notify_new_video(video_id, config, domain):
     """Post a newly added video to the webhooks, or hold it for its transcodes."""
-    if not _has_webhook(config):
+    if suppress_notification(video_id) or not _has_webhook(config):
         return
     if _webhooks_wait_for_transcodes(config):
         logger.info(f"Holding webhooks for {video_id} until its transcodes are made")
@@ -513,6 +519,7 @@ def disable_mfa(username):
 
 @cli.command()
 @click.option("--root", "-r", help="root video path to scan", required=False)
+@serialized_video_scan
 def scan_videos(root):
     with create_app().app_context():
         paths = current_app.config['PATHS']
@@ -543,7 +550,8 @@ def scan_videos(root):
                 continue  # Skip chunk files silently
             elif f.name.startswith('._'):
                 continue  # Skip macOS sidecar files silently
-            elif TRANSCODE_PATTERN.search(f.name):
+            elif (TRANSCODE_PATTERN.search(f.name)
+                  and reservation(str(f.relative_to(videos_path)), util.video_id(f)) is None):
                 logger.debug(f"Skipping transcoded file: {f.name}")
                 skipped_count += 1
             else:
@@ -575,6 +583,11 @@ def scan_videos(root):
                     folder_id = folder.id if folder else None
                     if existing.folder_id != folder_id:
                         db.session.query(Video).filter_by(video_id=existing.video_id).update({ "folder_id": folder_id })
+                    # A scanner can crash after committing Video but before
+                    # VideoInfo. Only a reserved import may repair that gap with
+                    # guaranteed link-only visibility on retry.
+                    if existing.info is None and reservation(path, video_id) is not None:
+                        new_videos.append(existing)
                 if not existing.available:
                     logger.debug(f"Updating Video {video_id}, available=True")
                     db.session.query(Video).filter_by(video_id=existing.video_id).update({ "available": True })
@@ -617,7 +630,7 @@ def scan_videos(root):
                     os.symlink(src, dst, dir_fd=fd)
                 except FileExistsError:
                     logger.info(f"{dst} exists already")
-            info = VideoInfo(video_id=nv.video_id, title=Path(nv.path).stem, private=video_config["private"])
+            info = VideoInfo(video_id=nv.video_id, title=Path(nv.path).stem, private=initial_private(nv.path, nv.video_id, video_config["private"]))
             db.session.add(info)
         db.session.commit()
 
@@ -727,6 +740,7 @@ def scan_videos(root):
 @click.option("--title", help="initial title for the video (defaults to filename stem)", required=False, default=None)
 @click.option("--uploaded-by", type=int, help="id of the user who uploaded this video", required=False, default=None)
 @click.option("--client-mtime", type=float, help="the file's modified time on the uploader's machine, in seconds since the epoch; the recorded date when the file carries none of its own", required=False, default=None)
+@serialized_video_scan
 def scan_video(ctx, path, tag_ids, game_id, title, uploaded_by, client_mtime):
     with create_app().app_context():
         paths = current_app.config['PATHS']
@@ -748,14 +762,16 @@ def scan_video(ctx, path, tag_ids, game_id, title, uploaded_by, client_mtime):
         TRANSCODE_PATTERN = re.compile(r'-(?:720p|1080p)\.mp4$', re.IGNORECASE)
         
         # Check if the file is a transcoded version and skip it
-        if (videos_path / path).is_file() and TRANSCODE_PATTERN.search((videos_path / path).name):
+        imported_source = ((videos_path / path).is_file()
+                           and reservation(str(path), util.video_id(videos_path / path)) is not None)
+        if (videos_path / path).is_file() and TRANSCODE_PATTERN.search((videos_path / path).name) and not imported_source:
             logger.warning(f"Skipping transcoded file: {path}. Transcoded files should not be scanned.")
             return
         
         video_file = ((videos_path / path) if (videos_path / path).is_file()
                      and (videos_path / path).suffix.lower() in SUPPORTED_FILE_EXTENSIONS
                      and not CHUNK_FILE_PATTERN.search((videos_path / path).name)
-                     and not TRANSCODE_PATTERN.search((videos_path / path).name)
+                     and (not TRANSCODE_PATTERN.search((videos_path / path).name) or imported_source)
                      and not (videos_path / path).name.startswith('._') else None)
         if video_file:
             video_rows = Video.query.all()
@@ -813,7 +829,7 @@ def scan_video(ctx, path, tag_ids, game_id, title, uploaded_by, client_mtime):
                         os.symlink(src, dst, dir_fd=fd)
                     except FileExistsError:
                         logger.debug(f"{dst} exists already")
-                info = VideoInfo(video_id=v.video_id, title=title or Path(v.path).stem, private=video_config["private"])
+                info = VideoInfo(video_id=v.video_id, title=title or Path(v.path).stem, private=initial_private(v.path, v.video_id, video_config["private"]))
                 db.session.add(info)
                 db.session.commit()
 

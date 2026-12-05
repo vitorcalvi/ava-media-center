@@ -33,11 +33,14 @@
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^4.3.4",
+    "playwright": "1.62.1",
     "vite": "^6.3.1"
   },
   "scripts": {
     "start": "vite",
     "build": "vite build",
+    "test:instagram-import": "node --test tests/instagram-import.test.mjs",
+    "test:instagram-import:browser": "npm run build && node --test tests/instagram-import.browser.mjs",
     "preview": "vite preview"
   }
 }

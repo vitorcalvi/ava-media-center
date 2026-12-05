@@ -5,3 +5,5 @@
 !importer.py
 !instagram_source.py
 !export_source.py
+!job_store.py
+!web_worker.py
