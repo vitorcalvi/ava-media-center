@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -97,8 +98,13 @@ def lock(state, name):
         os.close(fd)
 
 
-def min_free(path, next_bytes=0):
-    if shutil.disk_usage(path).free - next_bytes < MIN_FREE_BYTES:
+def min_free(directory_path, next_bytes=0):
+    if isinstance(directory_path, int):
+        statvfs = os.statvfs(directory_path)
+        free = statvfs.f_bavail * statvfs.f_frsize
+    else:
+        free = shutil.disk_usage(directory_path).free
+    if free - next_bytes < MIN_FREE_BYTES:
         raise ImportLimitError("Not enough disk space: 10 GiB must remain free")
 
 
@@ -349,17 +355,32 @@ def manifest(state, batch_id):
     return batch, report
 
 
-def inventory(path):
+def inventory(directory):
     names = {}
-    for child in sorted(path.iterdir()):
-        if child.suffix.lower() != ".mp4":
-            continue
-        try:
-            with regular_read(child) as stream:
-                names[child.name] = hashlib.file_digest(stream, "sha256").hexdigest()
-        except (OSError, ValueError):
-            # This entry is still occupied even if it is not safe to open.
-            names[child.name] = None
+    if isinstance(directory, int):
+        fd = directory
+        for name in sorted(os.listdir(fd)):
+            if not name.lower().endswith(".mp4"):
+                continue
+            try:
+                child_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                with os.fdopen(child_fd, "rb") as stream:
+                    if not stat.S_ISREG(os.fstat(child_fd).st_mode):
+                        raise ValueError("Not a regular file")
+                    names[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+            except (OSError, ValueError):
+                # This entry is still occupied even if it is not safe to open.
+                names[name] = None
+    else:
+        for child in sorted(directory.iterdir()):
+            if child.suffix.lower() != ".mp4":
+                continue
+            try:
+                with regular_read(child) as stream:
+                    names[child.name] = hashlib.file_digest(stream, "sha256").hexdigest()
+            except (OSError, ValueError):
+                # This entry is still occupied even if it is not safe to open.
+                names[child.name] = None
     return names
 
 
@@ -427,9 +448,12 @@ def publish_batch(state_dir, batch_id, target_path, before_copy=None, target_fd=
         target_fd = os.open(directory(target), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     else:
         target_fd = os.dup(target_fd)
-    pinned = Path(f"/proc/self/fd/{target_fd}")
+    # Linux resolves this through the pinned handle. Other platforms fall back to
+    # the pathname; web callers re-check the directory inode in before_copy.
+    proc_fd = Path(f"/proc/self/fd/{target_fd}")
+    pinned = proc_fd if proc_fd.is_dir() else target
     result = {"batch": batch_id, "published": 0, "already_present": 0, "errors": [], "files": []}
-    temps = []
+    temp_names = []
     try:
         with lock(state, ".publish.lock"):
             batch, report = manifest(state, batch_id)
@@ -437,7 +461,7 @@ def publish_batch(state_dir, batch_id, target_path, before_copy=None, target_fd=
             try:
                 batch, report, entries = verify_batch(state, batch_id)
                 media = directory(batch / "media")
-                existing = inventory(pinned)
+                existing = inventory(target_fd)
                 names_by_hash = {digest: name for name, digest in existing.items() if digest is not None}
                 planned = []
                 for entry in entries:
@@ -452,16 +476,18 @@ def publish_batch(state_dir, batch_id, target_path, before_copy=None, target_fd=
                         continue
                     # These .part files are prepared only after the entire batch
                     # is eligible, and never match Fireshare's video scanner.
-                    with regular_read(media / name) as src:
-                        with tempfile.NamedTemporaryFile(mode="wb", prefix=".publish-", suffix=".part", dir=pinned, delete=False) as dest:
-                            temp = Path(dest.name)
-                            temps.append(temp)
-                            size, copied = write_stream(src, dest, pinned, entry["bytes"])
-                            if size != entry["bytes"] or copied != digest:
-                                raise ValueError("Staged clip size or checksum changed")
-                            os.fchmod(dest.fileno(), 0o644)
-                    item["temp"] = temp
-                    item["source_path"] = temp
+                    temp_name = ".publish-" + secrets.token_hex(16) + ".part"
+                    temp_fd = os.open(temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                      0o600, dir_fd=target_fd)
+                    temp_names.append(temp_name)
+                    with os.fdopen(temp_fd, "wb") as dest, regular_read(media / name) as src:
+                        size, copied = write_stream(src, dest, target_fd, entry["bytes"])
+                        if size != entry["bytes"] or copied != digest:
+                            raise ValueError("Staged clip size or checksum changed")
+                        os.fchmod(dest.fileno(), 0o644)
+                    # Hash the verified private copy, never the downloader-writable staging file.
+                    item["temp"] = temp_name
+                    item["source_path"] = pinned / temp_name
                 if before_copy:
                     before_copy([{k: v for k, v in item.items() if k != "temp"} for item in planned])
                 for item in planned:
@@ -470,7 +496,7 @@ def publish_batch(state_dir, batch_id, target_path, before_copy=None, target_fd=
                     else:
                         # linkat never replaces a collision and follows the pinned
                         # directory, even if a pathname is swapped concurrently.
-                        os.link(item["temp"].name, item["filename"], src_dir_fd=target_fd,
+                        os.link(item["temp"], item["filename"], src_dir_fd=target_fd,
                                 dst_dir_fd=target_fd, follow_symlinks=False)
                         result["published"] += 1
                     result["files"].append({k: item[k] for k in ("item_id", "filename", "sha256", "already_present")})
@@ -478,8 +504,11 @@ def publish_batch(state_dir, batch_id, target_path, before_copy=None, target_fd=
             except (OSError, ValueError, ImportLimitError) as exc:
                 result["errors"].append({"scope": "batch", "error": type(exc).__name__ if isinstance(exc, OSError) else str(exc)})
             finally:
-                for temp in temps:
-                    temp.unlink(missing_ok=True)
+                for name in temp_names:
+                    try:
+                        os.unlink(name, dir_fd=target_fd)
+                    except FileNotFoundError:
+                        pass
             result["finished"] = utcnow().isoformat()
             atomic_json(batch / "last-publish.json", result)
             return result
