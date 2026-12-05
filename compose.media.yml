@@ -1,0 +1,70 @@
+name: ava-media-center
+
+x-videos: &videos
+  type: bind
+  source: ${AVA_VIDEOS_DIR:-./ava-media-data/videos}
+  bind:
+    create_host_path: false
+
+x-state: &state
+  type: bind
+  source: ./ava-media-data/private/state
+  target: /state
+  bind:
+    create_host_path: false
+
+x-import-worker: &import-worker
+  image: ava-media-center-importer:local
+  build:
+    context: ./instagram-importer
+  profiles: [import]
+  user: "${AVA_UID:-1000}:${AVA_GID:-1000}"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:size=100m,mode=1777,noexec,nosuid,nodev"]
+  cpus: 1.0
+  mem_limit: 1g
+  pids_limit: 100
+  init: true
+
+services:
+  fireshare:
+    image: ${AVA_FIRESHARE_IMAGE:-shaneisrael/fireshare:latest-lite}
+    ports:
+      - "127.0.0.1:${AVA_PORT:-8080}:80"
+    environment:
+      ADMIN_USERNAME: ${AVA_ADMIN_USERNAME:-ava-admin}
+      ADMIN_PASSWORD: ${AVA_ADMIN_PASSWORD:?Set AVA_ADMIN_PASSWORD locally before running Compose}
+      PUID: ${AVA_UID:-1000}
+      PGID: ${AVA_GID:-1000}
+      DOMAIN: ${AVA_DOMAIN:-}
+    volumes:
+      - ./ava-media-data/data:/data
+      - ./ava-media-data/processed:/processed
+      - ./ava-media-data/images:/images
+      - <<: *videos
+        target: /videos
+
+  instagram-importer:
+    <<: *import-worker
+    environment:
+      IMPORT_ROLE: stager
+    volumes:
+      - type: bind
+        source: ./ava-media-data/private/intake
+        target: /input
+        read_only: true
+        bind:
+          create_host_path: false
+      - *state
+
+  instagram-publisher:
+    <<: *import-worker
+    network_mode: none
+    environment:
+      IMPORT_ROLE: publisher
+    volumes:
+      - *state
+      - <<: *videos
+        target: /publish

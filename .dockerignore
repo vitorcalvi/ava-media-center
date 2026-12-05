@@ -5,3 +5,5 @@
 **/*.mov
 **/*.MOV
 app/server/test_videos/*.*
+ava-media-data/
+.env

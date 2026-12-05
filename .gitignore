@@ -10,6 +10,8 @@ dev.conf
 root/
 root_processed/
 dev_root/
+/ava-media-data/
+/.env
 
 *.[Mm][Pp]4
 *.[Mm][Kk][Vv]

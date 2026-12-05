@@ -1,0 +1,7 @@
+# Allow only needed files for build context
+*
+!Dockerfile
+!requirements.txt
+!importer.py
+!instagram_source.py
+!export_source.py

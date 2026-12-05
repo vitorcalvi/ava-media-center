@@ -1,3 +1,13 @@
+# Ava Media Center
+
+Ava Media Center is a fork of [Fireshare](https://github.com/fireshare-app/fireshare) with an on-demand Instagram video importer. Download videos you own or have permission to use, or stage MP4s from a creator export, then explicitly publish an approved batch into Fireshare’s video library. Staged clips are not visible to Fireshare, and publishing is never automatic.
+
+**[Set up Ava Media Center and import videos →](docs/AvaMediaCenter.md)**
+
+The Ava Compose stack uses Fireshare’s official image and leaves its web UI unchanged. The importer runs from the command line. The original Fireshare documentation follows below; the upstream GPLv3 [license](LICENSE) is retained.
+
+---
+
 <!-- PROJECT LOGO -->
 <br />
 <p align="center">
